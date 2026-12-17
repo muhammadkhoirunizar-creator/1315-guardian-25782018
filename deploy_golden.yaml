@@ -9,7 +9,7 @@
     - name: Configure router hostname and syslog
       cisco.ios.ios_config:
         lines:
-          - "hostname {{ inventory_hostname }}"
+          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
           - "logging host {{ syslog_server }}"
       notify: Save Running Config
 
@@ -47,7 +47,7 @@
     - name: Configure switch hostname and syslog
       cisco.ios.ios_config:
         lines:
-          - "hostname {{ inventory_hostname }}"
+          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
           - "logging host {{ syslog_server }}"
       notify: Save Running Config
 
