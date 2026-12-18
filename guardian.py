@@ -2,6 +2,7 @@
 import csv
 import os
 import re
+import subprocess
 import time
 import yaml
 
@@ -22,6 +23,8 @@ router_policy = policy["router_policy"]
 switch_policy = policy["switch_policy"]
 
 poll_interval = policy["guardian"]["poll_interval"]
+MAX_HEAL_ATTEMPTS = policy["guardian"].get("max_heal_attempts", 3)
+PLAYBOOK = "deploy_golden.yaml"
 
 # Read all devices from inventory
 global_vars = inventory["all"]["vars"]
@@ -40,8 +43,9 @@ for group_name in ("routers", "switches"):
             "secret": global_vars["ansible_become_password"],
         })
 
-# Prepare CSV
+# Prepare CSV & Incident Report files
 CSV_FILE = f"monitoring_log_{xyz}.csv"
+REPORT_FILE = f"incident_report_{xyz}.md"
 
 CSV_HEADER = [
     "timestamp", "cycle", "device", "code",
@@ -52,6 +56,15 @@ if not os.path.exists(CSV_FILE) or os.path.getsize(CSV_FILE) == 0:
     with open(CSV_FILE, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(CSV_HEADER)
+
+if not os.path.exists(REPORT_FILE):
+    with open(REPORT_FILE, "w") as f:
+        f.write(f"# Incident Report - GUARDIAN-{xyz}\n\n")
+
+
+def append_report(text):
+    with open(REPORT_FILE, "a") as f:
+        f.write(text)
 
 
 # GS-01: Check hostname
@@ -236,14 +249,46 @@ def poll_all():
     return results
 
 
-# Main monitoring loop
+# Run Ansible remediation ONLY on drifted hosts
+def run_ansible_heal(drifted_hosts):
+    limit_str = ",".join(sorted(set(drifted_hosts)))
+    cmd = [
+        "ansible-playbook",
+        "-i", "inventory.yaml",
+        PLAYBOOK,
+        "--limit", limit_str,
+    ]
+    print(f"[HEAL] running: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        recap = ""
+        if "PLAY RECAP" in proc.stdout:
+            recap = "PLAY RECAP" + proc.stdout.split("PLAY RECAP")[-1].strip()
+        else:
+            recap = proc.stdout.strip() or proc.stderr.strip()
+
+        print(f"[HEAL] exit code: {proc.returncode}")
+        return proc.returncode, recap, limit_str
+    except subprocess.TimeoutExpired:
+        print("[HEAL] ERROR: Ansible playbook timed out after 300s")
+        return -1, "TIMEOUT after 300s", limit_str
+
+
+# Main monitoring & self-healing loop
 def main():
     cycle = 0
+    incident_id = 0
+    active_incident = None
 
     print(
         f"[GUARDIAN-{xyz}] monitoring "
         f"{', '.join(d['name'] for d in devices)} "
-        f"every {poll_interval}s"
+        f"every {poll_interval}s (max heals: {MAX_HEAL_ATTEMPTS})"
     )
 
     try:
@@ -251,13 +296,15 @@ def main():
             start = time.time()
             cycle += 1
 
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now = datetime.now()
+            timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
 
             print(f"\n[{timestamp}] === cycle {cycle} ===")
 
             results = poll_all()
 
-            rows = []
+            drifted_items = []
+            drifted_hosts = []
 
             for name, checks in results:
                 for check in checks:
@@ -270,9 +317,95 @@ def main():
                             f"[DRIFT] {name} {check['code']} "
                             f"{check['item']}: {check['actual']}"
                         )
+                        drifted_items.append((name, check))
+                        drifted_hosts.append(name)
                     else:
                         print(f"[UNREACHABLE] {name} {check['code']} {check['item']}")
 
+            # Determine action for this cycle
+            action_map = {}
+
+            if drifted_items:
+                # Open new incident if none is active
+                if active_incident is None:
+                    incident_id += 1
+                    active_incident = {
+                        "id": incident_id,
+                        "detected_at": now,
+                        "detected_str": timestamp,
+                        "attempts": 0,
+                        "escalated": False,
+                    }
+                    print(f"[INCIDENT #{incident_id}] OPENED at {timestamp}")
+                    table_rows = "\n".join(
+                        f"| {dev_name} | {chk['code']} | {chk['item']} | {chk['actual']} |"
+                        for dev_name, chk in drifted_items
+                    )
+                    append_report(
+                        f"## Incident #{incident_id} - detected {timestamp}\n\n"
+                        "| Device | Code | Item | Actual |\n"
+                        "| --- | --- | --- | --- |\n"
+                        f"{table_rows}\n\n"
+                    )
+
+                # Heal if under max attempts
+                if active_incident["attempts"] < MAX_HEAL_ATTEMPTS:
+                    active_incident["attempts"] += 1
+                    attempt_num = active_incident["attempts"]
+                    print(
+                        f"[HEAL {attempt_num}/{MAX_HEAL_ATTEMPTS}] "
+                        f"remediating {', '.join(sorted(set(drifted_hosts)))}"
+                    )
+                    rc, recap, limit_str = run_ansible_heal(drifted_hosts)
+                    append_report(
+                        f"### Remediation attempt {attempt_num}\n"
+                        f"`ansible-playbook -i inventory.yaml deploy_golden.yaml "
+                        f"--limit {limit_str}` -> exit {rc}\n\n"
+                        f"```text\n{recap}\n```\n\n"
+                    )
+                    for dev_name, chk in drifted_items:
+                        action_map[(dev_name, chk["code"])] = "TRIGGER_ANSIBLE"
+                else:
+                    if not active_incident["escalated"]:
+                        active_incident["escalated"] = True
+                        print(
+                            f"[ESCALATE_HUMAN] Incident #{active_incident['id']} "
+                            f"still drifting after {MAX_HEAL_ATTEMPTS} attempts!"
+                        )
+                        append_report(
+                            f"### Escalated ({timestamp})\n"
+                            f"Status: **ESCALATE_HUMAN** after "
+                            f"{MAX_HEAL_ATTEMPTS} failed remediation attempts. "
+                            "Manual intervention required.\n\n---\n\n"
+                        )
+                    for dev_name, chk in drifted_items:
+                        action_map[(dev_name, chk["code"])] = "ESCALATE_HUMAN"
+
+            else:
+                # No drift found -> verify recovery if an incident was open
+                if active_incident is not None:
+                    ttr = int((now - active_incident["detected_at"]).total_seconds())
+                    print(
+                        f"[VERIFIED_RECOVERED] Incident #{active_incident['id']} "
+                        f"recovered in {ttr}s after {active_incident['attempts']} attempt(s)"
+                    )
+                    append_report(
+                        f"### Verified recovered ({timestamp})\n"
+                        f"Time to recover: **{ttr} s** after "
+                        f"{active_incident['attempts']} attempt(s).\n\n---\n\n"
+                    )
+                    for name, checks in results:
+                        for check in checks:
+                            if check["status"] == "COMPLIANT":
+                                action_map[(name, check["code"])] = "VERIFIED_RECOVERED"
+                    active_incident = None
+
+            # Write all 21 rows to CSV
+            rows = []
+            for name, checks in results:
+                for check in checks:
+                    status = check["status"]
+                    action = action_map.get((name, check["code"]), "NONE")
                     rows.append([
                         timestamp,
                         cycle,
@@ -282,7 +415,7 @@ def main():
                         check["expected"],
                         check["actual"],
                         status,
-                        "NONE"
+                        action
                     ])
 
             with open(CSV_FILE, "a", newline="") as f:
@@ -298,6 +431,7 @@ def main():
     except KeyboardInterrupt:
         print("\n[GUARDIAN] Monitoring stopped by user.")
         print(f"Log saved: {CSV_FILE}")
+        print(f"Report saved: {REPORT_FILE}")
 
 
 if __name__ == "__main__":
